@@ -1,0 +1,599 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from backtesting import Backtest, Strategy
+
+STOXX600_TICKERS = [
+# Netherlands
+"ASML.AS","ADYEN.AS","INGA.AS","PHIA.AS","DSFIR.AS","IMCD.AS","PRX.AS",
+
+# Germany
+"SAP.DE","SIE.DE","DTE.DE","ALV.DE","BAS.DE","BMW.DE","VOW3.DE",
+"MBG.DE","IFX.DE","DB1.DE","DBK.DE","HEN3.DE","RWE.DE","EOAN.DE",
+"MTX.DE","FRE.DE","FME.DE","HEI.DE","ZAL.DE","BEI.DE",
+
+# France
+"MC.PA","OR.PA","TTE.PA","SAN.PA","AIR.PA","BNP.PA","DG.PA",
+"ADS.PA","SU.PA","CAP.PA","KER.PA","ENGI.PA","ACA.PA","GLE.PA",
+"RI.PA","VIV.PA","STLA.PA","ML.PA","ORA.PA",
+
+# UK
+"AZN.L","HSBA.L","SHEL.L","BP.L","ULVR.L","GSK.L","DGE.L",
+"RIO.L","NG.L","REL.L","BA.L","BT-A.L","LSEG.L","PRU.L",
+"BARC.L","LLOY.L","STAN.L","AAL.L","IMB.L",
+
+# Switzerland
+"NESN.SW","ROG.SW","NOVN.SW","UBSG.SW","CSGN.SW",
+"ZURN.SW","ABBN.SW","SIKA.SW","HOLN.SW","GIVN.SW",
+
+# Spain
+"IBE.MC","SAN.MC","BBVA.MC","ITX.MC","TEF.MC","REP.MC","FER.MC",
+
+# Italy
+"ENEL.MI","ENI.MI","ISP.MI","UCG.MI","STM.MI","PST.MI",
+
+# Denmark
+"NOVO-B.CO","DSV.CO","MAERSK-B.CO","ORSTED.CO","VWS.CO",
+
+# Sweden
+"ATCO-A.ST","VOLV-B.ST","ERIC-B.ST","SEB-A.ST","SHB-A.ST","SKF-B.ST",
+
+# Finland
+"NOKIA.HE","KNEBV.HE","UPM.HE","STERV.HE",
+
+# Belgium
+"ABI.BR","KBC.BR","SOLB.BR","UCB.BR",
+
+# Norway
+"EQNR.OL","DNB.OL","TEL.OL","YAR.OL",
+
+# Ireland
+"CRH.L","RYA.L","KERRY.IR",
+
+# Portugal
+"EDP.LS","GALP.LS",
+
+# Austria
+"OMV.VI","ERST.VI",
+
+# Poland
+"PKN.WA","PKO.WA",
+
+# Czech
+"CEZ.PR"
+]
+SP500_TICKERS = [
+"AAPL","MSFT","NVDA","AMZN","GOOGL","GOOG","META","BRK.B","TSLA","LLY",
+"AVGO","JPM","V","XOM","UNH","MA","PG","HD","COST","MRK",
+"ABBV","PEP","KO","BAC","WMT","CRM","NFLX","ADBE","TMO","ACN",
+"CSCO","MCD","DHR","LIN","ABT","AMD","INTC","TXN","QCOM","HON",
+"NEE","PM","ORCL","IBM","UPS","RTX","UNP","CAT","LOW","AMGN",
+"INTU","SBUX","MS","GS","BLK","SPGI","NOW","ISRG","GE","BKNG",
+"DE","ADP","ELV","TJX","SCHW","PLD","MDT","CB","AXP","AMAT",
+"LRCX","ADI","MMC","SYK","REGN","VRTX","GILD","CI","MO","SO",
+"DUK","AEP","EOG","SLB","CVX","COP","PSX","VLO","KMI","WMB",
+"FDX","NSC","ETN","EMR","ITW","ROK","PH","MMM","BA","LMT",
+"NOC","GD","HWM","AON","PGR","ALL","TRV","MET","PRU","AIG",
+"C","USB","PNC","TFC","COF","DFS","ICE","CME","MCO","MSCI",
+"FIS","FISV","PAYX","GPN","MAA","SPG","O","CCI","AMT","EQIX",
+"DLR","PSA","WELL","VICI","EXR","AVB","EQR","ARE","KMB","CL",
+"GIS","K","HSY","MKC","SJM","EL","LVMUY","TJX","ROST","LOW",
+"TGT","DG","DLTR","KR","WBA","CVS","UNH","HCA","CNC","HUM",
+"ANTM","BIIB","BMY","LLY","MRNA","PFE","ZTS","IDXX","ILMN","DXCM",
+"EW","BDX","SYF","PYPL","SQ","SHOP","UBER","LYFT","ABNB","BKNG",
+"MAR","HLT","RCL","CCL","NCLH","DAL","AAL","UAL","LUV","TXT",
+"UAL","PCAR","F","GM","TSN","HRL","KHC","CPB","MDLZ","PEP",
+"CHD","CLX","PG","KO","PM","MO","STZ","BF.B","TAP","SYY",
+"COST","WMT","HD","LOW","TGT","DG","DLTR","ROST","TJX","ULTA",
+"ORLY","AZO","GPC","AAP","TSCO","POOL","FAST","GWW","URI","ODFL",
+"CHRW","JBHT","XPO","EXPD","UPS","FDX","DAL","LUV","UAL","AAL",
+"NEE","DUK","SO","AEP","EXC","XEL","ED","EIX","PEG","SRE"
+]
+def sanitize_symbol(symbol: str) -> str:
+    return (
+        symbol.replace("^", "")
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("=", "_")
+        .replace(":", "_")
+        .replace(" ", "_")
+    )
+
+
+def csv_path_for_symbol(data_dir: Path, symbol: str) -> Path:
+    return data_dir / f"{sanitize_symbol(symbol)}_weekly.csv"
+
+
+def flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [c[0] if isinstance(c, tuple) else c for c in out.columns]
+    return out
+
+
+def clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        raise ValueError("Empty dataframe.")
+
+    out = flatten_columns(df).copy()
+    out.index = pd.to_datetime(out.index)
+    out = out.sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+
+    if "Close" not in out.columns:
+        raise ValueError("Dataframe must contain 'Close'.")
+
+    for col in ["Open", "High", "Low"]:
+        if col not in out.columns:
+            out[col] = out["Close"]
+
+    if "Volume" not in out.columns:
+        out["Volume"] = 0
+
+    keep = ["Open", "High", "Low", "Close", "Volume"]
+    out = out[keep].dropna(subset=["Close"])
+
+    return out
+
+
+def download_weekly_data(symbol: str, start: str, end: Optional[str] = None) -> pd.DataFrame:
+    df = yf.download(
+        tickers=symbol,
+        start=start,
+        end=end,
+        interval="1wk",
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+        group_by="column",
+    )
+    return clean_ohlcv(df)
+
+
+def load_or_download_symbol(
+    symbol: str,
+    data_dir: Path,
+    start: str,
+    end: Optional[str] = None,
+    force_download: bool = False,
+) -> pd.DataFrame:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = csv_path_for_symbol(data_dir, symbol)
+
+    if path.exists() and not force_download:
+        print(f"[CACHE] Loading existing CSV for {symbol}: {path}")
+        df = pd.read_csv(path, parse_dates=["Date"]).set_index("Date")
+        return clean_ohlcv(df)
+
+    print(f"[DOWNLOAD] Fetching weekly data for {symbol}")
+    df = download_weekly_data(symbol, start, end)
+
+    df_to_save = df.copy()
+    df_to_save.index.name = "Date"
+    df_to_save.to_csv(path)
+    print(f"[SAVE] Saved {symbol} to {path}")
+
+    return df
+
+
+def build_index_features(index_df: pd.DataFrame) -> pd.DataFrame:
+    out = index_df.copy()
+    out["index_ma10"] = out["Close"].rolling(10).mean()
+    out["index_ma10_prev"] = out["index_ma10"].shift(1)
+    out["index_trend_up"] = (out["index_ma10"] > out["index_ma10_prev"]).astype(int)
+    return out[["index_trend_up"]]
+
+
+def build_stock_features(stock_df: pd.DataFrame) -> pd.DataFrame:
+    out = stock_df.copy()
+    out["roc20"] = (out["Close"] / out["Close"].shift(20) - 1.0) * 100.0
+    out["prior_20w_high"] = out["Close"].shift(1).rolling(20).max()
+    return out
+
+
+def merge_stock_and_index(stock_df: pd.DataFrame, index_df: pd.DataFrame) -> pd.DataFrame:
+    idx_features = build_index_features(index_df)
+    stk_features = build_stock_features(stock_df)
+
+    merged = stk_features.join(idx_features, how="inner")
+    merged = merged.dropna(subset=["Close"])
+    return merged
+
+
+class WeekendTrendTrader(Strategy):
+    def init(self) -> None:
+        self.highest_close_since_entry = None
+
+    def next(self) -> None:
+        close = float(self.data.Close[-1])
+        index_trend_up = bool(self.data.index_trend_up[-1])
+
+        roc20 = self.data.roc20[-1]
+        prior_20w_high = self.data.prior_20w_high[-1]
+
+        if np.isnan(roc20) or np.isnan(prior_20w_high):
+            return
+
+        if not self.position:
+            entry_signal = (
+                index_trend_up
+                and roc20 > 30.0
+                and close > prior_20w_high
+            )
+
+            if entry_signal:
+                self.buy()
+                self.highest_close_since_entry = close
+            return
+
+        if self.highest_close_since_entry is None:
+            self.highest_close_since_entry = close
+        else:
+            self.highest_close_since_entry = max(self.highest_close_since_entry, close)
+
+        if index_trend_up:
+            stop_price = self.highest_close_since_entry * 0.60
+        else:
+            stop_price = self.highest_close_since_entry * 0.90
+
+        if close <= stop_price:
+            self.position.close()
+            self.highest_close_since_entry = None
+
+
+def calculate_rar(equity: pd.Series, periods_per_year: int = 52) -> tuple[float, float]:
+    equity = equity.dropna()
+
+    if len(equity) < 2:
+        return np.nan, np.nan
+
+    if (equity <= 0).any():
+        return np.nan, np.nan
+
+    y = np.log(equity.to_numpy(dtype=float))
+    x = np.arange(len(y), dtype=float)
+
+    slope, intercept = np.polyfit(x, y, 1)
+
+    y_hat = intercept + slope * x
+    ss_res = np.sum((y - y_hat) ** 2)
+    ss_tot = np.sum((y - np.mean(y)) ** 2)
+
+    if ss_tot == 0:
+        r_squared = np.nan
+    else:
+        r_squared = 1.0 - ss_res / ss_tot
+
+    rar_pct = (np.exp(slope * periods_per_year) - 1.0) * 100.0
+    return float(rar_pct), float(r_squared)
+
+
+def _extract_drawdown_episodes(equity: pd.Series) -> list[dict]:
+    equity = equity.dropna()
+    if equity.empty:
+        return []
+
+    episodes = []
+
+    running_peak = equity.iloc[0]
+    peak_date = equity.index[0]
+
+    in_drawdown = False
+    trough_value = equity.iloc[0]
+    trough_date = equity.index[0]
+
+    for dt, val in equity.items():
+        if val >= running_peak:
+            if in_drawdown:
+                depth = 1.0 - (trough_value / running_peak)
+                length_days = (dt - peak_date).days
+                episodes.append({
+                    "start": peak_date,
+                    "trough": trough_date,
+                    "end": dt,
+                    "depth": float(depth),
+                    "length_days": int(length_days),
+                })
+                in_drawdown = False
+
+            running_peak = val
+            peak_date = dt
+            trough_value = val
+            trough_date = dt
+        else:
+            if not in_drawdown:
+                in_drawdown = True
+                trough_value = val
+                trough_date = dt
+            elif val < trough_value:
+                trough_value = val
+                trough_date = dt
+
+    if in_drawdown:
+        last_dt = equity.index[-1]
+        depth = 1.0 - (trough_value / running_peak)
+        length_days = (last_dt - peak_date).days
+        episodes.append({
+            "start": peak_date,
+            "trough": trough_date,
+            "end": last_dt,
+            "depth": float(depth),
+            "length_days": int(length_days),
+        })
+
+    return episodes
+
+
+def calculate_r_cubed(equity: pd.Series, rar_pct: float, top_n: int = 5) -> float:
+    if pd.isna(rar_pct):
+        return np.nan
+
+    episodes = _extract_drawdown_episodes(equity)
+    if not episodes:
+        return np.nan
+
+    deepest = sorted(episodes, key=lambda e: e["depth"], reverse=True)[:top_n]
+    if not deepest:
+        return np.nan
+
+    avg_dd = float(np.mean([e["depth"] for e in deepest]))
+    avg_len_days = float(np.mean([e["length_days"] for e in deepest]))
+
+    if avg_dd <= 0 or avg_len_days <= 0:
+        return np.nan
+
+    length_adjusted_avg_max_dd = avg_dd * (avg_len_days / 365.0)
+    rar_decimal = rar_pct / 100.0
+
+    return float(rar_decimal / length_adjusted_avg_max_dd)
+
+
+def calculate_robust_sharpe_ratio(equity: pd.Series, rar_pct: float) -> float:
+    if pd.isna(rar_pct):
+        return np.nan
+
+    equity = equity.dropna()
+    if len(equity) < 2:
+        return np.nan
+
+    monthly_equity = equity.resample("ME").last().dropna()
+    monthly_returns = monthly_equity.pct_change().dropna()
+
+    if len(monthly_returns) < 2:
+        return np.nan
+
+    monthly_std = float(monthly_returns.std(ddof=1))
+    if monthly_std == 0:
+        return np.nan
+
+    annualized_std = monthly_std * np.sqrt(12.0)
+    rar_decimal = rar_pct / 100.0
+
+    return float(rar_decimal / annualized_std)
+
+
+def calculate_custom_performance_metrics(
+    stats: pd.Series,
+    periods_per_year: int = 52
+) -> dict:
+    equity_curve = stats.get("_equity_curve")
+    if equity_curve is None or "Equity" not in equity_curve.columns:
+        return {
+            "RAR [%]": np.nan,
+            "R-Squared": np.nan,
+            "R-Cubed": np.nan,
+            "Robust Sharpe Ratio": np.nan,
+        }
+
+    equity = equity_curve["Equity"].copy()
+
+    rar_pct, r_squared = calculate_rar(equity, periods_per_year=periods_per_year)
+    r_cubed = calculate_r_cubed(equity, rar_pct)
+    robust_sharpe = calculate_robust_sharpe_ratio(equity, rar_pct)
+
+    return {
+        "RAR [%]": rar_pct,
+        "R-Squared": r_squared,
+        "R-Cubed": r_cubed,
+        "Robust Sharpe Ratio": robust_sharpe,
+    }
+
+
+def run_backtest_for_symbol(
+    symbol: str,
+    index_df: pd.DataFrame,
+    data_dir: Path,
+    start: str,
+    end: Optional[str],
+    force_download: bool,
+    cash: float,
+    commission: float,
+    save_details: bool = False,
+) -> dict:
+    stock_df = load_or_download_symbol(
+        symbol=symbol,
+        data_dir=data_dir,
+        start=start,
+        end=end,
+        force_download=force_download,
+    )
+
+    data = merge_stock_and_index(stock_df, index_df)
+
+    if len(data) < 40:
+        raise ValueError(f"Not enough weekly data after merging for {symbol}.")
+
+    bt = Backtest(
+        data,
+        WeekendTrendTrader,
+        cash=cash,
+        commission=commission,
+        trade_on_close=True,
+        exclusive_orders=True,
+        finalize_trades=True,
+    )
+
+    stats = bt.run()
+
+    custom_metrics = calculate_custom_performance_metrics(stats, periods_per_year=52)
+    for key, value in custom_metrics.items():
+        stats.loc[key] = value
+
+    if save_details:
+        trades = stats.get("_trades")
+        if trades is not None and len(trades) > 0:
+            trades_path = f"trades_{symbol}.csv"
+            trades.to_csv(trades_path, index=False)
+            print(f"[SAVE] Wrote {trades_path}")
+
+        equity_curve = stats.get("_equity_curve")
+        if equity_curve is not None:
+            equity_path = f"equity_{symbol}.csv"
+            equity_curve.to_csv(equity_path)
+            print(f"[SAVE] Wrote {equity_path}")
+
+    return {
+        "Symbol": symbol,
+        "Return [%]": stats.get("Return [%]"),
+        "Buy & Hold Return [%]": stats.get("Buy & Hold Return [%]"),
+        "# Trades": stats.get("# Trades"),
+        "Win Rate [%]": stats.get("Win Rate [%]"),
+        "Max. Drawdown [%]": stats.get("Max. Drawdown [%]"),
+        "Sharpe Ratio": stats.get("Sharpe Ratio"),
+        "RAR [%]": stats.get("RAR [%]"),
+        "R-Squared": stats.get("R-Squared"),
+        "R-Cubed": stats.get("R-Cubed"),
+        "Robust Sharpe Ratio": stats.get("Robust Sharpe Ratio"),
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Weekend Trend Trader backtest loop using backtesting.py and Yahoo Finance weekly data."
+    )
+
+    parser.add_argument(
+        "--stocks",
+        nargs="+",
+        required=False,
+        help="Stock symbols, e.g. AAPL MSFT NVDA",
+    )
+    parser.add_argument(
+        "--index",
+        required=True,
+        help="Index symbol, e.g. ^GSPC or SPY",
+    )
+    parser.add_argument(
+        "--start",
+        required=True,
+        help="Start date YYYY-MM-DD",
+    )
+    parser.add_argument(
+        "--end",
+        default=None,
+        help="Optional end date YYYY-MM-DD",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default="data",
+        help="Directory for cached CSV files",
+    )
+    parser.add_argument(
+        "--cash",
+        type=float,
+        default=10_000,
+        help="Initial cash per stock backtest",
+    )
+    parser.add_argument(
+        "--commission",
+        type=float,
+        default=0.0,
+        help="Commission as fraction, e.g. 0.001 = 0.1%%",
+    )
+    parser.add_argument(
+        "--force-download",
+        action="store_true",
+        help="Redownload data even if CSV already exists",
+    )
+    parser.add_argument(
+        "--save-details",
+        action="store_true",
+        help="Save trades_SYMBOL.csv and equity_SYMBOL.csv for each stock",
+    )
+    parser.add_argument(
+        "--sort-by",
+        default="R-Cubed",
+        help="Column to sort final results by",
+    )
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    data_dir = Path(args.data_dir)
+
+    index_df = load_or_download_symbol(
+        symbol=args.index,
+        data_dir=data_dir,
+        start=args.start,
+        end=args.end,
+        force_download=args.force_download,
+    )
+
+    results = []
+
+    #for symbol in args.stocks:
+    for symbol in STOXX600_TICKERS:
+        try:
+            row = run_backtest_for_symbol(
+                symbol=symbol,
+                index_df=index_df,
+                data_dir=data_dir,
+                start=args.start,
+                end=args.end,
+                force_download=args.force_download,
+                cash=args.cash,
+                commission=args.commission,
+                save_details=args.save_details,
+            )
+
+            results.append(row)
+
+            ret = row["Return [%]"]
+            rc = row["R-Cubed"]
+
+            ret_str = f"{ret:.2f}" if pd.notna(ret) else "nan"
+            rc_str = f"{rc:.4f}" if pd.notna(rc) else "nan"
+
+            print(f"[OK] {symbol}: Return={ret_str}%, R-Cubed={rc_str}")
+
+        except Exception as e:
+            print(f"[ERROR] {symbol}: {e}")
+
+    if not results:
+        print("No results generated.")
+        return
+
+    results_df = pd.DataFrame(results)
+
+    if args.sort_by in results_df.columns:
+        results_df = results_df.sort_values(args.sort_by, ascending=False)
+    else:
+        print(f"[WARN] sort column '{args.sort_by}' not found. No sorting applied.")
+
+    print("\nBatch Results:")
+    print(results_df)
+
+    results_df.to_csv("batch_results.csv", index=False)
+    print("[SAVE] Wrote batch_results.csv")
+
+
+if __name__ == "__main__":
+    main()
